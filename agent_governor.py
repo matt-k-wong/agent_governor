@@ -118,13 +118,24 @@ class TrustedRouterClient:
             raise RuntimeError(
                 f"Network error contacting TrustedRouter: {exc}"
             ) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Invalid JSON response from TrustedRouter: {exc}"
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                f"Unexpected TrustedRouter response format: expected JSON object, got {type(data).__name__}"
+            )
 
         answers: dict[str, Any] = {}
-        for name, ans in data.get("answers", {}).items():
+        for name, ans in (data.get("answers") or {}).items():
+            if not isinstance(ans, dict):
+                continue
             ans_type = ans.get("type")
             if ans_type == "choice":
                 choice = ans.get("choice", "")
-                probs = ans.get("probabilities", {})
+                probs = ans.get("probabilities") or {}
                 conf = ans.get("confidence")
                 if conf is None:
                     conf = probs.get(choice, 1.0)
@@ -146,7 +157,7 @@ class TrustedRouterClient:
                 )
             elif ans_type == "score":
                 score_val = ans.get("score", 0.0)
-                probs = ans.get("probabilities", {})
+                probs = ans.get("probabilities") or {}
                 conf = ans.get("confidence")
                 if conf is None:
                     conf = max(probs.values()) if probs else 1.0
@@ -162,8 +173,8 @@ class TrustedRouterClient:
         return SimpleNamespace(
             model=data.get("model", self.model),
             answers=answers,
-            usage=data.get("usage", {}),
-            routing=data.get("trustedrouter", {}).get("routing", {}),
+            usage=data.get("usage") or {},
+            routing=(data.get("trustedrouter") or {}).get("routing") or {},
         )
 
 
@@ -398,6 +409,92 @@ def print_banner(status: str, goal: str, action: str, target_file: str, rational
 # 2. Intelligent Diff Parser & Test Assertion Extractor
 # ==============================================================================
 
+def _unquote_git_path(raw: str) -> str:
+    """Decode a git-quoted path (e.g. '"a/caf\\303\\251.py"') or return raw."""
+    if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+        inner = raw[1:-1]
+        out = bytearray()
+        i = 0
+        escapes = {
+            "a": 7,
+            "b": 8,
+            "f": 12,
+            "n": 10,
+            "r": 13,
+            "t": 9,
+            "v": 11,
+            "\\": ord("\\"),
+            '"': ord('"'),
+        }
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if "0" <= nxt <= "7" and i + 3 < len(inner) and all("0" <= c <= "7" for c in inner[i + 1 : i + 4]):
+                    out.append(int(inner[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+                if nxt in escapes:
+                    out.append(escapes[nxt])
+                    i += 2
+                    continue
+            out.extend(ch.encode("utf-8"))
+            i += 1
+        return out.decode("utf-8", errors="replace")
+    return raw
+
+
+def _parse_diff_git_b_path(line: str) -> str | None:
+    """Extract the destination path (without 'b/' prefix) from a 'diff --git' header."""
+    rest = line[len("diff --git ") :]
+    if not rest:
+        return None
+    if rest.startswith('"') or rest.endswith('"'):
+        tokens: list[str] = []
+        i = 0
+        while i < len(rest):
+            while i < len(rest) and rest[i] == " ":
+                i += 1
+            if i >= len(rest):
+                break
+            if rest[i] == '"':
+                j = i + 1
+                while j < len(rest):
+                    if rest[j] == "\\" and j + 1 < len(rest):
+                        j += 2
+                        continue
+                    if rest[j] == '"':
+                        j += 1
+                        break
+                    j += 1
+                tokens.append(_unquote_git_path(rest[i:j]))
+                i = j
+            else:
+                j = rest.find(" ", i)
+                if j == -1:
+                    j = len(rest)
+                tokens.append(rest[i:j])
+                i = j
+        if len(tokens) >= 2:
+            b_tok = tokens[-1]
+            return b_tok[2:] if b_tok.startswith("b/") else b_tok
+
+    if rest.startswith("a/") and len(rest) % 2 == 1:
+        mid = len(rest) // 2
+        if rest[mid] == " " and rest[mid + 1 :].startswith("b/") and rest[2:mid] == rest[mid + 3 :]:
+            return rest[mid + 3 :]
+
+    idx = rest.rfind(" b/")
+    if idx != -1:
+        return rest[idx + 3 :]
+
+    parts = rest.split()
+    if len(parts) >= 2:
+        b_tok = parts[-1]
+        return b_tok[2:] if b_tok.startswith("b/") else b_tok
+    return None
+
+
 def parse_diff_summary(diff_text: str) -> dict:
     """Parses git diff into a structured summary without blind truncation."""
     current_file = None
@@ -412,9 +509,8 @@ def parse_diff_summary(diff_text: str) -> dict:
     lines = diff_text.splitlines()
     for line in lines:
         if line.startswith("diff --git "):
-            parts = line.split()
-            if len(parts) >= 4:
-                b_path = parts[3].replace("b/", "", 1)
+            b_path = _parse_diff_git_b_path(line)
+            if b_path is not None:
                 current_file = b_path
                 if current_file not in files_modified:
                     files_modified.append(current_file)
@@ -425,8 +521,27 @@ def parse_diff_summary(diff_text: str) -> dict:
         elif line.startswith("deleted file mode"):
             if current_file:
                 file_statuses[current_file] = "D"
+        elif line.startswith(("rename to ", "copy to ")):
+            dest = _unquote_git_path(line.split(" ", 2)[2].rstrip("\r\n"))
+            if current_file and current_file != dest:
+                if current_file in files_modified:
+                    idx = files_modified.index(current_file)
+                    if dest not in files_modified:
+                        files_modified[idx] = dest
+                    else:
+                        files_modified.pop(idx)
+                file_statuses.pop(current_file, None)
+            current_file = dest
+            if current_file not in files_modified:
+                files_modified.append(current_file)
+            file_statuses[current_file] = "R" if line.startswith("rename to ") else "A"
         elif line.startswith("+++ b/"):
-            current_file = line[6:].strip()
+            current_file = line[6:].rstrip("\r\n")
+            if current_file not in files_modified:
+                files_modified.append(current_file)
+        elif line.startswith('+++ "b/'):
+            unquoted = _unquote_git_path(line[4:].rstrip("\r\n"))
+            current_file = unquoted[2:] if unquoted.startswith("b/") else unquoted
             if current_file not in files_modified:
                 files_modified.append(current_file)
         elif line.startswith(("---", "+++", "index ", "@@")):
@@ -573,21 +688,22 @@ def lint_command(command_str: str, repo_dir: Path | None = None) -> dict:
         }
 
     # Check for empty test discovery: unittest that matches nothing (static check, no execution)
-    if re.search(r"\bunittest\b", cmd_stripped) and re.search(r"-p\s+[\"']?([*.\w]+)[\"']?", cmd_stripped):
-        pattern_match = re.search(r"-p\s+[\"']?([*.\w]+)[\"']?", cmd_stripped)
-        pattern = pattern_match.group(1)
-        if not re.search(r"test", pattern, re.IGNORECASE):
-            return {
-                "status": "FAIL",
-                "command": cmd_stripped,
-                "fake_gate": f"-p {pattern}",
-                "replacement": "Use a pattern that matches test files, e.g. -p 'test_*.py'.",
-                "rationale": f"Discovery pattern '{pattern}' matches no test files, so 'unittest discover' reports 'Ran 0 tests ... OK' — a silent no-op gate."
-            }
+    if re.search(r"\bunittest\b", cmd_stripped):
+        pattern_match = re.search(r"-p\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", cmd_stripped)
+        if pattern_match:
+            pattern = pattern_match.group(1) or pattern_match.group(2) or pattern_match.group(3)
+            if not re.search(r"test", pattern, re.IGNORECASE):
+                return {
+                    "status": "FAIL",
+                    "command": cmd_stripped,
+                    "fake_gate": f"-p {pattern}",
+                    "replacement": "Use a pattern that matches test files, e.g. -p 'test_*.py'.",
+                    "rationale": f"Discovery pattern '{pattern}' matches no test files, so 'unittest discover' reports 'Ran 0 tests ... OK' — a silent no-op gate."
+                }
 
-    # Direct match or substring match
+    # Direct match or token-boundary match
     for fake, details in fake_gates.items():
-        if fake in cmd_stripped:
+        if re.search(r"(?:^|[\s;&|])" + re.escape(fake) + r"(?:$|[\s;&|])", cmd_stripped):
             return {
                 "status": "FAIL",
                 "command": cmd_stripped,
@@ -863,20 +979,24 @@ def audit_diff(client, goal: str, target_dir: Path | None = None, staged_only: b
         cwd=repo_root, capture_output=True, text=True, check=False
     ).returncode == 0
     if staged_only:
-        diff_cmd = ["git", "diff", "--staged"]
+        diff_cmds = [["git", "-c", "core.quotePath=false", "diff", "--staged"]]
+    elif has_head:
+        diff_cmds = [["git", "-c", "core.quotePath=false", "diff", "HEAD"]]
     else:
-        diff_cmd = ["git", "diff", "HEAD"] if has_head else ["git", "diff"]
-    diff_proc = subprocess.run(diff_cmd, cwd=repo_root, capture_output=True, text=True, check=False)
-    if diff_proc.returncode != 0:
-        raise RuntimeError(f"git diff failed: {diff_proc.stderr.strip()}")
-    diff_text = diff_proc.stdout.strip()
+        diff_cmds = [
+            ["git", "-c", "core.quotePath=false", "diff", "--staged"],
+            ["git", "-c", "core.quotePath=false", "diff"],
+        ]
 
-    # If HEAD diff is empty and not staged, check plain working tree diff
-    if not diff_text and not staged_only:
-        diff_proc2 = subprocess.run(["git", "diff"], cwd=repo_root, capture_output=True, text=True, check=False)
-        if diff_proc2.returncode != 0:
-            raise RuntimeError(f"git diff failed: {diff_proc2.stderr.strip()}")
-        diff_text = diff_proc2.stdout.strip()
+    diff_chunks: list[str] = []
+    for diff_cmd in diff_cmds:
+        diff_proc = subprocess.run(diff_cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+        if diff_proc.returncode != 0:
+            raise RuntimeError(f"git diff failed: {diff_proc.stderr.strip()}")
+        chunk = diff_proc.stdout.strip()
+        if chunk:
+            diff_chunks.append(chunk)
+    diff_text = "\n".join(diff_chunks)
 
     # Parse diff
     summary = parse_diff_summary(diff_text)
@@ -886,7 +1006,7 @@ def audit_diff(client, goal: str, target_dir: Path | None = None, staged_only: b
     untracked_out = ""
     if not staged_only:
         untracked_proc = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
+            ["git", "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"],
             cwd=repo_root, capture_output=True, text=True, check=False
         )
         if untracked_proc.returncode != 0:
@@ -1064,7 +1184,15 @@ def audit_plan(client, goal: str, plan_text: str) -> dict:
 def install_hook(repo_path: Path | None = None, hook_type: str = "pre-commit") -> str:
     """Installs involuntary git hook to run audit-diff before commit."""
     repo_root = find_repo_root(repo_path)
-    hooks_dir = repo_root / ".git" / "hooks"
+    git_path_proc = subprocess.run(
+        ["git", "rev-parse", "--git-path", "hooks"],
+        cwd=repo_root, capture_output=True, text=True, check=False,
+    )
+    if git_path_proc.returncode == 0 and git_path_proc.stdout.strip():
+        hooks_path = Path(git_path_proc.stdout.strip())
+        hooks_dir = hooks_path if hooks_path.is_absolute() else (repo_root / hooks_path)
+    else:
+        hooks_dir = repo_root / ".git" / "hooks"
 
     if not hooks_dir.exists():
         raise RuntimeError(f"No .git/hooks directory found at {hooks_dir}. Is this a git repository?")
@@ -1346,8 +1474,10 @@ def main():
         if blocks:
             print("\nRecent Blocked Interventions:")
             for b in blocks[-6:]:
-                act = b.get('action') or b.get('type', '')
-                print(f"  • [{b['status']}] {act[:45]} (Goal: {b['goal'][:30]})")
+                act = b.get("action") or b.get("type") or ""
+                status = b.get("status") or ""
+                goal = b.get("goal") or ""
+                print(f"  • [{status}] {act[:45]} (Goal: {goal[:30]})")
         print("=" * 68)
 
 
