@@ -4,6 +4,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -178,11 +180,16 @@ class TestReportMissingGoal(unittest.TestCase):
                 + json.dumps({"status": "BLOCK_HIGH_RISK", "type": "audit-diff", "goal": None}) + "\n",
                 encoding="utf-8",
             )
+            buf = StringIO()
             with (
                 patch.object(agent_governor, "LEDGER_FILE", ledger),
                 patch.object(sys, "argv", ["agent-governor", "report"]),
+                redirect_stdout(buf),
             ):
                 agent_governor.main()
+            out = buf.getvalue()
+            self.assertIn("BLOCK_SCOPE_CREEP", out)
+            self.assertIn("BLOCK_HIGH_RISK", out)
 
 
 if __name__ == "__main__":
